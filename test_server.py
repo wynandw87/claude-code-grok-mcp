@@ -551,15 +551,41 @@ def t_retry_500_on_get():
 check("500 is retried on read-only GET", t_retry_500_on_get)
 
 def t_retry_gives_up():
+    # GET (no billing side effects): connection errors retried, then a clear error.
     try:
-        with_stubbed_http(
-            [m.requests.RequestException("conn reset")],
-            lambda: m.request_with_retry("POST", "http://x", timeout=1),
-        )
+        with_stubbed_http([m.requests.RequestException("conn reset")],
+                          lambda: m.request_with_retry("GET", "http://x", timeout=1))
         raise AssertionError("did not raise after exhausting retries")
     except RuntimeError as e:
         assert "failed after" in str(e), e
-check("connection errors give up with a clear error", t_retry_gives_up)
+check("GET connection errors retried, then give up clearly", t_retry_gives_up)
+
+def t_post_not_resent_after_timeout():
+    for exc in (m.requests.exceptions.ReadTimeout("slow"), m.requests.exceptions.ConnectionError("reset"),
+                m.requests.exceptions.ChunkedEncodingError("cut")):
+        try:
+            (_, calls) = with_stubbed_http([exc], lambda: m.request_with_retry("POST", "http://x", timeout=1))
+            raise AssertionError("no error raised")
+        except RuntimeError as e:
+            assert "not retried" in str(e), e
+    calls = []
+    orig = m.requests.request
+    def once(method, url, **kw):
+        calls.append(1)
+        raise m.requests.exceptions.ReadTimeout("slow")
+    m.requests.request = once
+    try:
+        try:
+            m.request_with_retry("POST", "http://x", timeout=1)
+        except RuntimeError:
+            pass
+        assert len(calls) == 1, f"billable POST sent {len(calls)} times after a read timeout"
+    finally:
+        m.requests.request = orig
+    (resp, calls) = with_stubbed_http([m.requests.exceptions.ConnectTimeout("no route"), 200],
+                                      lambda: m.request_with_retry("POST", "http://x", timeout=1))
+    assert resp.status_code == 200 and len(calls) == 2, "ConnectTimeout (nothing sent) should be retried"
+check("POST never re-sent after it may have been processed", t_post_not_resent_after_timeout)
 
 def t_rewind_called():
     handle = io.BytesIO(b"payload")
@@ -572,54 +598,191 @@ def t_rewind_called():
     assert handle.tell() == 0, "file handle was not rewound before retry"
 check("multipart upload rewinds its file handle before retry", t_rewind_called)
 
-# --- 10. cancellation -----------------------------------------------------
-def t_cancel_detection():
-    lines = [
-        json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/list"}),
-        json.dumps({"method": "notifications/cancelled", "params": {"requestId": 7}}),
-    ]
-    orig_stdin, orig_has = sys.stdin, m._stdin_has_data
-    m.pending_stdin_lines.clear()
-    sys.stdin = io.StringIO("\n".join(lines) + "\n")
-    m._stdin_has_data = lambda: sys.stdin.tell() < len(sys.stdin.getvalue())
-    try:
-        assert m.check_for_cancellation(7) is True, "cancel for request 7 not detected"
-        assert len(m.pending_stdin_lines) == 1, m.pending_stdin_lines
-        assert "tools/list" in m.pending_stdin_lines[0], "unrelated message was dropped"
-    finally:
-        sys.stdin, m._stdin_has_data = orig_stdin, orig_has
-        m.pending_stdin_lines.clear()
-check("cancellation detected, unrelated messages buffered", t_cancel_detection)
+# --- 10. stdin reader / cancellation ------------------------------------
+def pipe_reader(*messages, close=True):
+    r, w = os.pipe()
+    os.write(w, "".join(json.dumps(x) + "\n" for x in messages).encode("utf-8"))
+    if close:
+        os.close(w)
+    return m.StdinReader(r), w
 
-def t_cancel_wrong_id_ignored():
-    orig_stdin, orig_has = sys.stdin, m._stdin_has_data
-    m.pending_stdin_lines.clear()
-    sys.stdin = io.StringIO(
-        json.dumps({"method": "notifications/cancelled", "params": {"requestId": 99}}) + "\n"
-    )
-    m._stdin_has_data = lambda: sys.stdin.tell() < len(sys.stdin.getvalue())
+def with_reader(reader, fn):
+    orig = m.stdin_reader
+    m.stdin_reader = reader
+    m.pending_stdin_lines.clear(); m.cancelled_request_ids.clear()
     try:
-        assert m.check_for_cancellation(7) is False, "cancelled the wrong request"
+        return fn()
     finally:
-        sys.stdin, m._stdin_has_data = orig_stdin, orig_has
-        m.pending_stdin_lines.clear()
-check("cancel for a different request id is ignored", t_cancel_wrong_id_ignored)
+        m.stdin_reader = orig
+        m.pending_stdin_lines.clear(); m.cancelled_request_ids.clear()
+
+def t_cancel_detection():
+    # Both messages arrive in ONE pipe write - the case sys.stdin's read-ahead used to hide.
+    reader, w = pipe_reader({"jsonrpc": "2.0", "id": 9, "method": "tools/list"},
+                            {"method": "notifications/cancelled", "params": {"requestId": 7}}, close=False)
+    def run():
+        assert m.check_for_cancellation(7) is True, "cancel for request 7 not detected"
+        assert len(m.pending_stdin_lines) == 1 and "tools/list" in m.pending_stdin_lines[0], m.pending_stdin_lines
+    with_reader(reader, run)
+    os.close(w)
+check("cancellation detected even when batched with other messages", t_cancel_detection)
+
+def t_cancel_other_id_remembered():
+    reader, w = pipe_reader({"method": "notifications/cancelled", "params": {"requestId": 99}}, close=False)
+    def run():
+        assert m.check_for_cancellation(7) is False, "cancelled the wrong request"
+        assert 99 in m.cancelled_request_ids, "cancel for a queued request was dropped"
+    with_reader(reader, run)
+    os.close(w)
+check("cancel for a different (queued) request is remembered", t_cancel_other_id_remembered)
+
+def t_main_loop_protocol():
+    """Unknown notifications get no reply; a request cancelled while queued is skipped."""
+    sent = []
+    orig_send = m.send_response
+    m.send_response = sent.append
+    m.shutdown_requested = False
+    reader, _ = pipe_reader(
+        {"jsonrpc": "2.0", "method": "notifications/progress", "params": {}},
+        {"jsonrpc": "2.0", "id": 5, "method": "ping"},
+        {"jsonrpc": "2.0", "id": 6, "method": "ping", "params": {"note": "héllo ✓"}},
+    )
+    def run():
+        m.cancelled_request_ids.add(5)
+        m.main()
+    try:
+        with_reader(reader, run)
+    finally:
+        m.send_response = orig_send
+    assert [r.get("id") for r in sent] == [6], f"expected only a reply to ping 6, got {sent}"
+check("notifications never answered; queued cancelled requests skipped; UTF-8 input", t_main_loop_protocol)
 
 def t_poll_cancels():
-    orig = m.requests.request
-    m.requests.request = lambda *a, **k: FakeResponse(202)
-    orig_json = None
     class Pending(FakeResponse):
-        def json(self): return {"status": "pending"}
-    m.requests.request = lambda *a, **k: Pending(200)
+        def json(self): return {"status": "pending", "progress": 10}
+    polls = []
+    orig_get = m.requests.get
+    m.requests.get = lambda *a, **k: polls.append(1) or Pending(202)
+    checks = iter([False, False, True])  # cancel arrives while waiting after the first poll
     try:
-        m.poll_video_status("req-1", cancel_check=lambda: True)
+        m.poll_video_status("req-1", cancel_check=lambda: next(checks, True))
         raise AssertionError("poll did not stop on cancellation")
     except m.RequestCancelled as e:
         assert "req-1" in str(e), e
+        assert len(polls) == 1, f"expected exactly one poll before the cancel, got {len(polls)}"
     finally:
-        m.requests.request = orig
-check("video poll aborts on cancellation", t_poll_cancels)
+        m.requests.get = orig_get
+check("video poll aborts on a cancel that arrives mid-wait", t_poll_cancels)
+
+# --- 11. review fixes ---------------------------------------------------------
+def t_call_responses_payload():
+    cap, restore = capture_http({"output": [], "model": "grok-4.7", "status": "completed"})
+    try:
+        m.call_responses([{"role": "user", "content": "hi"}], model="grok-4.7", reasoning_effort="low",
+                         tools=[{"type": "web_search"}], prompt_cache_key="k1", max_turns=2)
+        p = cap[0]["json"]
+        assert cap[0]["url"].endswith("/v1/responses")
+        assert p["store"] is False and p["reasoning"] == {"effort": "low"}, p
+        assert p["include"] == ["reasoning.encrypted_content"] and p["prompt_cache_key"] == "k1" and p["max_turns"] == 2
+        assert "inline_citations" not in p and "temperature" not in p, p
+        m.call_responses([{"role": "user", "content": "hi"}], model="grok-4.20-0309-non-reasoning")
+        p2 = cap[1]["json"]
+        assert "include" not in p2 and "reasoning" not in p2, p2
+    finally:
+        restore()
+    cap, restore = capture_http({"output": [{"type": "message", "content": [{"type": "output_text", "text": "Blue"}]}]})
+    try:
+        assert m.call_grok_vision(["https://x/a.png"], "colour?") == "Blue"
+        content = cap[0]["json"]["input"][0]["content"]
+        assert content[0] == {"type": "input_image", "image_url": "https://x/a.png"}, content
+    finally:
+        restore()
+check("Responses payload: reasoning, include, cache key, vision parts", t_call_responses_payload)
+
+def t_video_review_rules():
+    gen = m.call_grok_video_gen
+    expect_value_error(lambda: gen("<IMAGE_1> walks", model="grok-imagine-video", image_path=png, reference_images=[png]),
+                       "grok-imagine-video-1.5")
+    expect_value_error(lambda: gen("", model="grok-imagine-video-1.5", reference_images=[png]), "prompt is required")
+    c = capture_video_payload(lambda: gen("", model="grok-imagine-video-1.5", image_path=png, last_frame=png))
+    assert "prompt" not in c["payload"], "pinned-frame video should allow an empty prompt"
+check("video: first-frame pin with references is 1.5-only; refs need a prompt", t_video_review_rules)
+
+def t_save_path_writable():
+    expect_value_error(lambda: m.resolve_save_path(tmp), "directory")
+    ro = os.path.join(tmp, "ro")
+    os.makedirs(ro, exist_ok=True)
+    os.chmod(ro, 0o500)
+    try:
+        if os.access(ro, os.W_OK):
+            return  # running as root: permission bits don't apply
+        expect_value_error(lambda: m.resolve_save_path(os.path.join(ro, "sub", "x.png")), "not a writable directory")
+    finally:
+        os.chmod(ro, 0o700)
+    assert m.resolve_save_path(os.path.join(tmp, "new", "deeper", "x.png"))  # creatable is fine
+check("save_path writability checked before any paid call", t_save_path_writable)
+
+def t_partial_image_batch():
+    out = m._parse_image_response({"data": [{"b64_json": "QUJD"}, {"b64_json": ""}]}, "p", "Image generation")
+    assert len(out["images"]) == 1 and out["withheld"] == 1, out
+    try:
+        m._parse_image_response({"data": [{"b64_json": ""}]}, "p", "Image generation")
+        raise AssertionError("all-empty batch accepted")
+    except RuntimeError as e:
+        assert "moderation" in str(e), e
+check("one empty image no longer discards the rest of a paid batch", t_partial_image_batch)
+
+def t_video_save_failure_keeps_request_id():
+    orig_poll, orig_dl = m.poll_video_status, m.download_video
+    m.poll_video_status = lambda *a, **k: {"status": "done", "video": {"url": "https://vid/x.mp4", "duration": 5}}
+    m.download_video = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("disk full"))
+    try:
+        m._finish_video_job(1, "req-77", None, False, [])
+        raise AssertionError("save failure swallowed")
+    except RuntimeError as e:
+        assert "req-77" in str(e) and "https://vid/x.mp4" in str(e), e
+    finally:
+        m.poll_video_status, m.download_video = orig_poll, orig_dl
+check("video save failure reports request_id and download URL", t_video_save_failure_keeps_request_id)
+
+def t_stt_url_is_multipart():
+    cap, restore = capture_http({"text": "hi"})
+    try:
+        m.call_grok_stt(audio_url="https://a/b.mp3", language="en")
+        c = cap[0]
+        assert "data" not in c or not c.get("data"), "fields sent urlencoded"
+        assert ("url", (None, "https://a/b.mp3")) in c["files"], c["files"]
+    finally:
+        restore()
+check("STT by URL is sent as multipart/form-data", t_stt_url_is_multipart)
+
+def t_failed_new_chat_does_not_evict():
+    m.sessions.clear()
+    for i in range(m.MAX_SESSIONS):
+        m.sessions[f"s{i}"] = {"model": "x", "turns": [], "created_at": 0, "last_active": time.time() + i}
+    orig = m.call_responses
+    m.call_responses = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("API down"))
+    try:
+        try:
+            m.handle_chat({"message": "hi"})
+        except RuntimeError:
+            pass
+        assert "s0" in m.sessions and len(m.sessions) == m.MAX_SESSIONS, "failed new chat evicted a live session"
+    finally:
+        m.call_responses = orig
+        m.sessions.clear()
+check("a failed new chat does not evict an existing session", t_failed_new_chat_does_not_evict)
+
+def t_default_voice_trusts_config():
+    orig = m.load_config
+    try:
+        m.load_config = lambda: {"voice": "nova-new"}   # newer than the bundled list
+        assert m.get_default_voice() == "nova-new"
+        m.load_config = lambda: {"voice": "../../etc"}
+        assert m.get_default_voice() == "eve"
+    finally:
+        m.load_config = orig
+check("configured voice newer than the bundled list is kept", t_default_voice_trusts_config)
 
 for status, name, msg in results:
     print(f"{status:5} {name}" + (f"  -> {msg}" if msg else ""))

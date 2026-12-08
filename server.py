@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional
 
 # Server version
-__version__ = "4.0.0"
+__version__ = "4.0.1"
 
 # xAI API endpoints
 XAI_API_BASE = "https://api.x.ai/v1"
@@ -100,6 +100,8 @@ DEFAULT_VOICE_FALLBACK = "eve"
 # Custom voice IDs (voice cloning, /v1/custom-voices) are 8-char lowercase alphanumeric.
 import re as _re
 _CUSTOM_VOICE_ID_RE = _re.compile(r"^[a-z0-9]{8}$")
+
+_VOICE_ID_RE = _re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 
 def is_custom_voice_id(voice: str) -> bool:
     return bool(voice) and bool(_CUSTOM_VOICE_ID_RE.match(voice))
@@ -299,7 +301,9 @@ def get_default_voice() -> str:
     """
     config = load_config()
     voice = str(config.get("voice") or "").strip().lower()
-    if voice in BUILTIN_VOICES_FALLBACK or is_custom_voice_id(voice):
+    # `config --voice` already checked it against the live roster, so trust
+    # any well-formed id - it may be a voice newer than the bundled list.
+    if voice in BUILTIN_VOICES_FALLBACK or is_custom_voice_id(voice) or _VOICE_ID_RE.match(voice):
         return voice
     return DEFAULT_VOICE_FALLBACK
 
@@ -484,47 +488,102 @@ class ShutdownRequested(Exception):
 class RequestCancelled(Exception):
     """Raised when the client cancels a long-running request mid-flight."""
 
+class StdinReader:
+    """Line reader over the raw stdin file descriptor.
+
+    sys.stdin's TextIOWrapper reads ahead: once it has pulled several
+    messages into its buffer, select() on the fd reports nothing pending, so
+    a cancel notification sitting in that buffer would go unseen. Reading the
+    fd directly keeps one buffer we control. Input is decoded as UTF-8 on
+    every platform (Windows would otherwise use the ANSI code page).
+    """
+
+    def __init__(self, fd: Optional[int] = None):
+        self.fd = sys.stdin.fileno() if fd is None else fd
+        self.buffer = b""
+        self.eof = False
+        self.can_poll = os.name == "posix"
+
+    def _split_line(self) -> Optional[str]:
+        if b"\n" not in self.buffer:
+            return None
+        raw, self.buffer = self.buffer.split(b"\n", 1)
+        return raw.decode("utf-8", errors="replace")
+
+    def readline(self) -> Optional[str]:
+        """Block for the next line; None at EOF."""
+        while True:
+            line = self._split_line()
+            if line is not None:
+                return line
+            if self.eof:
+                if self.buffer:
+                    rest, self.buffer = self.buffer, b""
+                    return rest.decode("utf-8", errors="replace")
+                return None
+            chunk = os.read(self.fd, 65536)
+            if not chunk:
+                self.eof = True
+            self.buffer += chunk
+
+    def poll_lines(self) -> List[str]:
+        """Complete lines available right now, without blocking (POSIX only)."""
+        if self.can_poll and not self.eof:
+            try:
+                while select.select([self.fd], [], [], 0)[0]:
+                    chunk = os.read(self.fd, 65536)
+                    if not chunk:
+                        self.eof = True
+                        break
+                    self.buffer += chunk
+            except (OSError, ValueError):
+                pass
+        lines = []
+        while True:
+            line = self._split_line()
+            if line is None:
+                return lines
+            lines.append(line)
+
+stdin_reader: Optional[StdinReader] = None
+
 # Messages read off stdin while waiting on a long job, replayed by the main loop.
 pending_stdin_lines: List[str] = []
+# Requests the client cancelled before the main loop got to them.
+cancelled_request_ids: set = set()
 
-def _stdin_has_data() -> bool:
-    """True if stdin has a line waiting. POSIX only; returns False elsewhere."""
-    if os.name != "posix":
-        return False
+def _cancel_target(line: str) -> Any:
+    """requestId if line is a notifications/cancelled message, else None."""
     try:
-        readable, _, _ = select.select([sys.stdin], [], [], 0)
-        return bool(readable)
-    except Exception:
-        return False
+        message = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(message, dict) and message.get("method") == "notifications/cancelled":
+        return (message.get("params") or {}).get("requestId")
+    return None
 
 def check_for_cancellation(target_request_id: Any) -> bool:
     """Drain stdin without blocking, looking for a cancel of target_request_id.
 
-    Unrelated messages are buffered for the main loop rather than dropped. On
-    Windows this is a no-op (select() can't watch a pipe), so cancellation
-    there still waits for the poll timeout.
+    Unrelated messages are buffered for the main loop rather than dropped.
+    Cancels for other requests are remembered so a request still queued
+    behind this one is skipped instead of run (and billed) later. On Windows
+    select() can't watch a pipe, so only already-buffered lines are seen.
     """
+    reader = stdin_reader
+    new_lines = reader.poll_lines() if reader is not None else []
     cancelled = False
-    while _stdin_has_data():
-        line = sys.stdin.readline()
-        if not line:
-            break
-        line = line.strip()
+    for raw in new_lines:
+        line = raw.strip()
         if not line:
             continue
-        try:
-            message = json.loads(line)
-        except json.JSONDecodeError:
+        target = _cancel_target(line)
+        if target is None:
             pending_stdin_lines.append(line)
-            continue
-        if (
-            isinstance(message, dict)
-            and message.get("method") == "notifications/cancelled"
-            and (message.get("params") or {}).get("requestId") == target_request_id
-        ):
+        elif target == target_request_id:
             cancelled = True
-            continue
-        pending_stdin_lines.append(line)
+        else:
+            cancelled_request_ids.add(target)
     return cancelled
 
 def handle_shutdown(signum, frame):
@@ -628,6 +687,15 @@ def request_with_retry(
             response = requests.request(method, url, **kwargs)
         except requests.RequestException as e:
             last_error = f"{type(e).__name__}: {e}"
+            # A write that failed after its body went out (read timeout,
+            # dropped connection) may already be running and billed on xAI's
+            # side; re-sending it would bill again. Only ConnectTimeout is
+            # known to fail before any bytes were sent.
+            if method.upper() != "GET" and not isinstance(e, requests.exceptions.ConnectTimeout):
+                raise RuntimeError(
+                    f"Request to {url} failed ({last_error}). It was not retried because "
+                    f"xAI may already have processed (and billed) it; check before re-running."
+                )
             if attempt >= max_retries:
                 raise RuntimeError(
                     f"Request to {url} failed after {attempt + 1} attempts - {last_error}"
@@ -1008,11 +1076,23 @@ def validate_video_path(file_path: str) -> str:
 def resolve_save_path(save_path: str, overwrite: bool = False) -> str:
     """Resolve an output path, refusing to clobber an existing file by default."""
     abs_path = os.path.abspath(save_path)
-    if os.path.exists(abs_path) and not overwrite:
-        raise ValueError(
-            f"Refusing to overwrite existing file: {abs_path}. "
-            f"Pass overwrite=true to replace it, or choose a different save_path."
-        )
+    if os.path.isdir(abs_path):
+        raise ValueError(f"save_path is a directory, not a file: {abs_path}")
+    if os.path.exists(abs_path):
+        if not overwrite:
+            raise ValueError(
+                f"Refusing to overwrite existing file: {abs_path}. "
+                f"Pass overwrite=true to replace it, or choose a different save_path."
+            )
+        if not os.access(abs_path, os.W_OK):
+            raise ValueError(f"Cannot write to {abs_path} (permission denied)")
+    # Checked up front so a paid result is never generated only to fail on
+    # save: the nearest existing ancestor must be a writable directory.
+    parent = os.path.dirname(abs_path)
+    while parent and not os.path.exists(parent):
+        parent = os.path.dirname(parent)
+    if parent and (not os.path.isdir(parent) or not os.access(parent, os.W_OK | os.X_OK)):
+        raise ValueError(f"Cannot save to {abs_path}: {parent} is not a writable directory")
     return abs_path
 
 def write_file_atomic(abs_path: str, data: bytes) -> str:
@@ -1119,18 +1199,22 @@ def _validate_image_options(
 
 def _parse_image_response(result: Dict[str, Any], prompt: str, label: str) -> Dict[str, Any]:
     images = []
+    withheld = 0
     for item in result.get("data", []) or []:
         b64 = item.get("b64_json", "")
         if not b64:
-            raise RuntimeError(f"{label} returned empty image data (possibly blocked by moderation).")
+            # Usually moderation. Keep the rest of a paid batch.
+            withheld += 1
+            continue
         images.append({
             "b64_json": b64,
             "revised_prompt": item.get("revised_prompt") or prompt,
             "mime_type": item.get("mime_type"),
         })
     if not images:
-        raise RuntimeError(f"{label} returned no images.")
-    return {"images": images, "cost": format_cost(result.get("usage"))}
+        reason = " (empty image data - likely blocked by moderation)" if withheld else ""
+        raise RuntimeError(f"{label} returned no images{reason}.")
+    return {"images": images, "withheld": withheld, "cost": format_cost(result.get("usage"))}
 
 def call_grok_image_gen(
     prompt: str,
@@ -1294,8 +1378,11 @@ def call_grok_video_gen(
         raise ValueError(f"aspect_ratio must be one of: {', '.join(VIDEO_ASPECT_RATIOS)}")
     if resolution and resolution not in VIDEO_RESOLUTIONS:
         raise ValueError(f"resolution must be one of: {', '.join(VIDEO_RESOLUTIONS)}")
-    if not (prompt or "").strip() and mode == "text-to-video":
-        raise ValueError("prompt is required for text-to-video")
+    if not (prompt or "").strip():
+        if mode == "text-to-video":
+            raise ValueError("prompt is required for text-to-video")
+        if reference_images or reference_voices:
+            raise ValueError("prompt is required with reference images/voices (refer to them as <IMAGE_n> / <AUDIO_n>)")
 
     if known:
         if resolution == "1080p" and model in VIDEO_MAX_1080P_EXCLUDED:
@@ -1308,6 +1395,8 @@ def call_grok_video_gen(
                 raise ValueError(f"{model} accepts at most {limit} reference images.")
         pinned = {
             "reference_voices": reference_voices, "last_frame": last_frame, "keyframes": keyframes,
+            # A first-frame pin alongside references is also 1.5-only.
+            "image_path with reference images": image_path if reference_images else None,
         }
         used = [k for k, v in pinned.items() if v]
         if used and model not in VIDEO_PINNED_FRAME_MODELS:
@@ -1726,8 +1815,11 @@ def call_grok_stt(
                 headers=headers, timeout=TIMEOUT_AUDIO, rewind=lambda: f.seek(0),
             )
     else:
+        # /v1/stt is multipart/form-data. Without a file part, requests would
+        # send a urlencoded body, so pass every field as a multipart part.
+        form = [(k, (None, v)) for k, v in data.items()] + files_list
         response = request_with_retry(
-            "POST", XAI_STT_API_URL, files=files_list or None, data=data,
+            "POST", XAI_STT_API_URL, files=form,
             headers=headers, timeout=TIMEOUT_AUDIO,
         )
 
@@ -1836,7 +1928,6 @@ def handle_chat(arguments: Dict[str, Any]) -> Dict[str, Any]:
             "last_active": time.time(),
         }
         sessions[session_id] = session
-        evict_sessions_over_limit()
         new_session = True
 
     session["last_active"] = time.time()
@@ -1856,6 +1947,10 @@ def handle_chat(arguments: Dict[str, Any]) -> Dict[str, Any]:
         raise
 
     session["turns"].append({"input": user_item, "output": resp["output"]})
+    if new_session:
+        # Only once the first turn succeeded, so a failed start can't evict
+        # a live session.
+        evict_sessions_over_limit()
     turns = len(session["turns"])
 
     result: Dict[str, Any] = {
@@ -2458,7 +2553,14 @@ def _finish_video_job(
         vid_request_id, cancel_check=lambda: check_for_cancellation(request_id),
     )
     video_data = video_result.get("video", {}) or {}
-    abs_path = download_video(video_data["url"], save_path or get_video_save_path(), overwrite)
+    try:
+        abs_path = download_video(video_data["url"], save_path or get_video_save_path(), overwrite)
+    except Exception as e:
+        # The job is done and paid for: keep everything needed to recover it.
+        raise RuntimeError(
+            f"Video is ready but could not be saved ({e}). Download it from {video_data['url']} "
+            f"(temporary URL) or poll GET /v1/videos/{vid_request_id}. request_id: {vid_request_id}"
+        )
     out = [f"Video saved to: {abs_path}"] + lines
     out.append(f"Duration: {video_data.get('duration', 'unknown')}s")
     if video_result.get("model"):
@@ -2647,6 +2749,8 @@ Provide specific, actionable feedback on:
                 lines.append(f"{prefix} saved to: {path}")
                 if img.get("revised_prompt") and img["revised_prompt"] != prompt:
                     lines.append(f"Revised prompt: {img['revised_prompt']}")
+            if gen.get("withheld"):
+                lines.append(f"{gen['withheld']} image(s) came back empty (likely moderation) and were skipped.")
             lines.append(f"Model: {image_model}")
             if gen.get("cost"):
                 lines.append(f"Cost: {gen['cost']}")
@@ -2885,8 +2989,8 @@ def main():
             if pending_stdin_lines:
                 line = pending_stdin_lines.pop(0)
             else:
-                line = sys.stdin.readline()
-                if not line:
+                line = stdin_reader.readline()
+                if line is None:
                     logger.info("EOF received, shutting down")
                     break
 
@@ -2911,14 +3015,24 @@ def main():
 
             method = request.get("method")
             request_id = request.get("id")
-            params = request.get("params", {})
+            params = request.get("params") or {}
 
-            # Handle notifications (no response needed)
-            if method == "notifications/initialized":
-                logger.info("Client initialized notification received")
+            # Notifications (no "id") never get a response, known or not.
+            if "id" not in request:
+                if method == "notifications/cancelled":
+                    cancelled_request_ids.add(params.get("requestId"))
+                    logger.info(f"Request cancelled: {params.get('requestId')}")
+                elif method == "notifications/initialized":
+                    logger.info("Client initialized notification received")
+                else:
+                    logger.info(f"Ignoring notification: {method}")
                 continue
-            elif method == "notifications/cancelled":
-                logger.info(f"Request cancelled: {params.get('requestId')}")
+
+            # Cancelled while it was still queued behind a long job: skip it
+            # rather than run (and bill) work nobody is waiting for.
+            if request_id in cancelled_request_ids:
+                cancelled_request_ids.discard(request_id)
+                logger.info(f"Skipping request {request_id}: cancelled before it started")
                 continue
 
             # Handle requests (response required)
@@ -2985,9 +3099,12 @@ def run_server():
     # Setup logging for server mode
     logger = setup_logging()
 
-    # Ensure unbuffered output for MCP protocol
-    sys.stdout = os.fdopen(sys.stdout.fileno(), 'w', 1)
-    sys.stderr = os.fdopen(sys.stderr.fileno(), 'w', 1)
+    # Line-buffered UTF-8 output for MCP protocol (Windows defaults to the
+    # ANSI code page otherwise).
+    global stdin_reader
+    sys.stdout = os.fdopen(sys.stdout.fileno(), 'w', 1, encoding="utf-8")
+    sys.stderr = os.fdopen(sys.stderr.fileno(), 'w', 1, encoding="utf-8")
+    stdin_reader = StdinReader()
 
     # Register signal handlers
     signal.signal(signal.SIGTERM, handle_shutdown)

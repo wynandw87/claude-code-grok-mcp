@@ -366,8 +366,8 @@ python server.py config --voice rex
 # Force a language
 > grok transcribe ./call.wav (language=es)
 
-# Speaker diarization with formatting
-> grok stt ./interview.flac (diarize=true, format=true)
+# Speaker diarization with formatting (format needs a language)
+> grok stt ./interview.flac (diarize=true, format=true, language=en)
 
 # Transcribe from a URL
 > grok transcribe (audio_url="https://example.com/talk.mp3")
