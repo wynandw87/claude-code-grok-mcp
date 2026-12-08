@@ -33,7 +33,7 @@ class FakeResponse:
 
 # --- 1. image/video input validation -------------------------------------
 def t_image_ext():
-    secret = os.path.join(tmp, "credentials")
+    secret = os.path.join(tmp, "notes")  # extensionless
     open(secret, "w").write("aws_secret_access_key=hunter2")
     try:
         m.validate_image_path(secret)
@@ -673,6 +673,36 @@ def t_poll_cancels():
     finally:
         m.requests.get = orig_get
 check("video poll aborts on a cancel that arrives mid-wait", t_poll_cancels)
+
+def t_credential_blocklist():
+    home = os.path.realpath(os.path.expanduser("~"))
+    blocked = [os.path.join(home, ".claude.json"), os.path.join(home, ".ssh", "notes.txt"),
+               os.path.join(home, ".aws", "config.json"), "/proj/.env", "/proj/.env.local",
+               "/proj/server.pem", "/proj/.npmrc"]
+    for p in blocked:
+        expect_value_error(lambda: m.reject_sensitive_path(p), "credentials")
+    for p in ["/proj/client_secret.json", "/proj/api_keys.txt", "/proj/github-token.md"]:
+        expect_value_error(lambda: m.reject_sensitive_path(p, check_name_words=True), "credentials")
+        m.reject_sensitive_path(p)  # name rule only applies to document uploads
+    for p in ["/proj/tokenizer.py", "/proj/password-reset.png", "/proj/notes.md", "/proj/environment.yml"]:
+        if p.endswith(".png"):
+            m.reject_sensitive_path(p)
+        else:
+            m.reject_sensitive_path(p, check_name_words=True)
+check("credential files are refused; ordinary names are not", t_credential_blocklist)
+
+def t_symlink_resolved():
+    secret = os.path.join(tmp, ".netrc")
+    open(secret, "w").write("machine x login y password z")
+    link = os.path.join(tmp, "holiday.png")
+    os.symlink(secret, link)
+    expect_value_error(lambda: m.validate_image_path(link), "credentials")
+    expect_value_error(lambda: m.validate_file_path(link), "credentials")
+    os.remove(link)
+    txt_link = os.path.join(tmp, "readme.txt")
+    os.symlink(png, txt_link)
+    expect_value_error(lambda: m.validate_file_path(txt_link), "Unsupported file type")  # real ext is .png
+check("symlinks are resolved before file checks", t_symlink_resolved)
 
 # --- 11. review fixes ---------------------------------------------------------
 def t_call_responses_payload():

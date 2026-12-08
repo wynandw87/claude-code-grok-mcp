@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional
 
 # Server version
-__version__ = "4.0.1"
+__version__ = "4.0.2"
 
 # xAI API endpoints
 XAI_API_BASE = "https://api.x.ai/v1"
@@ -985,11 +985,57 @@ def call_grok_responses(
 # File upload helpers
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Credential-file blocklist
+# ---------------------------------------------------------------------------
+# Tools that read a local file send its contents to xAI. If Claude is ever
+# steered by hostile content (a web page, a file in a cloned repo), it could be
+# told to "upload ~/.claude.json". These files are refused whatever the path,
+# extension or symlink used to reach them.
+
+SENSITIVE_HOME_DIRS = [
+    ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker", ".password-store",
+    os.path.join(".config", "gh"), os.path.join(".config", "gcloud"),
+]
+SENSITIVE_FILE_NAMES = {
+    ".claude.json", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".htpasswd",
+    "credentials", "credentials.json", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+}
+SENSITIVE_EXTENSIONS = {".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"}
+# Secret-sounding names; whole words so e.g. "tokenizer.py" is still allowed.
+_SENSITIVE_NAME_RE = _re.compile(
+    r"(^|[^a-z])(secrets?|credentials?|tokens?|private[_-]?keys?|api[_-]?keys?|passwords?|passwd)([^a-z]|$)"
+)
+
+def reject_sensitive_path(real_path: str, check_name_words: bool = False) -> None:
+    """Raise if real_path (already symlink-resolved) looks like a credentials file."""
+    name = os.path.basename(real_path).lower()
+    home = os.path.realpath(os.path.expanduser("~"))
+    blocked = (
+        name in SENSITIVE_FILE_NAMES
+        or name == ".env" or name.startswith(".env.")
+        or Path(name).suffix in SENSITIVE_EXTENSIONS
+        or any(
+            real_path == os.path.join(home, d) or real_path.startswith(os.path.join(home, d) + os.sep)
+            for d in SENSITIVE_HOME_DIRS
+        )
+        or (check_name_words and _SENSITIVE_NAME_RE.search(name))
+    )
+    if blocked:
+        raise ValueError(
+            f"Refusing to send {real_path} to xAI: it looks like a credentials/secrets file. "
+            f"If it really is safe to share, copy it to a file with a neutral name first."
+        )
+
 def validate_file_path(file_path: str, max_size_mb: int = MAX_FILE_SIZE_MB) -> str:
-    """Validate file exists, size, extension. Returns absolute path."""
-    abs_path = os.path.abspath(file_path)
+    """Validate file exists, size, extension. Returns the resolved absolute path.
+
+    Symlinks are resolved first so the checks apply to the real file.
+    """
+    abs_path = os.path.realpath(file_path)
     if not os.path.isfile(abs_path):
         raise ValueError(f"File not found: {abs_path}")
+    reject_sensitive_path(abs_path, check_name_words=True)
     size_mb = os.path.getsize(abs_path) / (1024 * 1024)
     if size_mb > max_size_mb:
         raise ValueError(f"File too large: {size_mb:.1f}MB (max {max_size_mb}MB)")
@@ -1050,10 +1096,11 @@ def get_mime_type(file_path: str) -> str:
 def _validate_input_path(
     file_path: str, extensions: set, max_size_mb: int, kind: str
 ) -> str:
-    """Shared validation for local files read and sent to xAI."""
-    abs_path = os.path.abspath(file_path)
+    """Shared validation for local files read and sent to xAI (symlinks resolved)."""
+    abs_path = os.path.realpath(file_path)
     if not os.path.isfile(abs_path):
         raise ValueError(f"File not found: {abs_path}")
+    reject_sensitive_path(abs_path)
     ext = Path(abs_path).suffix.lower()
     if ext not in extensions:
         raise ValueError(
@@ -1640,10 +1687,11 @@ def get_audio_save_path(extension: str = "mp3") -> str:
     return unique_output_path(AUDIO_OUTPUT_DIR, f"grok_{timestamp}", extension)
 
 def validate_audio_path(file_path: str) -> str:
-    """Validate audio file exists, size, and extension. Returns absolute path."""
-    abs_path = os.path.abspath(file_path)
+    """Validate audio file exists, size, and extension. Returns resolved absolute path."""
+    abs_path = os.path.realpath(file_path)
     if not os.path.isfile(abs_path):
         raise ValueError(f"File not found: {abs_path}")
+    reject_sensitive_path(abs_path)
     size_mb = os.path.getsize(abs_path) / (1024 * 1024)
     if size_mb > MAX_AUDIO_SIZE_MB:
         raise ValueError(f"Audio file too large: {size_mb:.1f}MB (max {MAX_AUDIO_SIZE_MB}MB)")
