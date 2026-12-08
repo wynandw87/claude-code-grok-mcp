@@ -9,6 +9,8 @@ spec = importlib.util.spec_from_file_location("srv", "server.py")
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 m.logger = m.setup_logging()
+# Keep the suite offline: seed the live voice roster with the bundled copy.
+m._live_cache["voices"] = dict(m.BUILTIN_VOICES_FALLBACK)
 
 results = []
 def check(name, fn):
@@ -21,6 +23,13 @@ def check(name, fn):
         results.append(("ERROR", name, f"{type(e).__name__}: {e}"))
 
 tmp = tempfile.mkdtemp()
+
+class FakeResponse:
+    def __init__(self, status_code, headers=None):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.text = f"status {status_code}"
+
 
 # --- 1. image/video input validation -------------------------------------
 def t_image_ext():
@@ -100,13 +109,17 @@ check("atomic write cleans up on failure", t_atomic_cleanup)
 # --- 3/4. model config validation ----------------------------------------
 def t_default_model_validation():
     orig = m.load_config
-    m.load_config = lambda: {"model": "grok-4-1-fast-reasoning"}
     try:
-        assert m.get_default_model() == "grok-4.5", m.get_default_model()
-        m.load_config = lambda: {"model": "grok-imagine-video"}
-        assert m.get_default_model() == "grok-4.5"
+        m.load_config = lambda: {"model": "grok-build-0.1"}          # retired
+        assert m.get_default_model() == "grok-4.7", m.get_default_model()
+        m.load_config = lambda: {"model": "grok-imagine-video"}      # not a text model
+        assert m.get_default_model() == "grok-4.7"
         m.load_config = lambda: {"model": "grok-4.3"}
         assert m.get_default_model() == "grok-4.3"
+        m.load_config = lambda: {"model": "grok-5"}                  # newer than this file: trusted
+        assert m.get_default_model() == "grok-5"
+        m.load_config = lambda: {}
+        assert m.get_default_model() == "grok-4.7"
     finally:
         m.load_config = orig
 check("get_default_model falls back on retired/non-text id", t_default_model_validation)
@@ -116,9 +129,39 @@ def t_config_cli_rejects_media_model():
                          capture_output=True, text=True)
     assert out.returncode == 1, out
     assert "image/video model" in out.stderr, out.stderr
-check("config --model rejects image/video models", t_config_cli_rejects_media_model)
+    out = subprocess.run([sys.executable, "server.py", "config", "--model", "grok-build-0.1"],
+                         capture_output=True, text=True)
+    assert out.returncode == 1 and "retired" in out.stderr, out.stderr
+check("config --model rejects image/video and retired models", t_config_cli_rejects_media_model)
 
-# --- 5. web_search filters nesting ---------------------------------------
+def t_resolve_text_model():
+    assert m.resolve_text_model(None) == m.DEFAULT_MODEL
+    assert m.resolve_text_model("grok-4.6") == "grok-4.6"
+    assert m.resolve_text_model("grok-9-future") == "grok-9-future"
+    for bad in ("grok-build-0.1", "grok-imagine-image"):
+        try:
+            m.resolve_text_model(bad)
+            raise AssertionError(f"{bad} accepted as a text model")
+        except ValueError:
+            pass
+check("resolve_text_model passes new ids, rejects retired/media", t_resolve_text_model)
+
+def t_reasoning_effort():
+    v = m.validate_reasoning_effort
+    assert v("grok-4.7", "xhigh") == "xhigh"
+    assert v("grok-4.3", "none") == "none"
+    assert v("grok-4.7", None) is None
+    assert v("grok-99", "high") == "high"  # unknown model: pass through
+    for model, effort in [("grok-4.7", "none"), ("grok-4.3", "high"),
+                          ("grok-4.20-0309-reasoning", "low"), ("grok-4.7", "max")]:
+        try:
+            v(model, effort)
+            raise AssertionError(f"{model} accepted reasoning_effort={effort}")
+        except ValueError:
+            pass
+check("reasoning_effort validated per model", t_reasoning_effort)
+
+# --- 5. web_search filters nesting / citations ----------------------------
 def t_web_search_filters():
     spec_ = m.build_tool_spec("web_search", filters={"excluded_domains": ["x.com"]})
     assert spec_ == {"type": "web_search", "filters": {"excluded_domains": ["x.com"]}}, spec_
@@ -126,76 +169,326 @@ def t_web_search_filters():
     assert xs == {"type": "x_search", "allowed_x_handles": ["elonmusk"]}, xs
 check("web_search nests filters, x_search stays flat", t_web_search_filters)
 
+def t_citations():
+    parsed = m.parse_responses_output({"output": [{"type": "message", "content": [{
+        "type": "output_text", "text": "hi [[1]](https://a.com)",
+        "annotations": [{"type": "url_citation", "url": "https://a.com", "title": "1"}]}]}],
+        "citations": ["https://a.com", "https://b.com"]})
+    out = m.format_citations(parsed["citations"])
+    assert "[https://a.com](https://a.com)" in out, out      # numeric title -> URL label
+    assert out.count("https://a.com)") == 1, "duplicate source"
+    assert "https://b.com" in out
+check("citations: numeric labels replaced, deduped", t_citations)
+
 # --- 6. session handling --------------------------------------------------
 def t_window():
-    msgs = [{"role": "system", "content": "sys"}]
-    for i in range(100):
-        msgs.append({"role": "user", "content": str(i)})
-        msgs.append({"role": "assistant", "content": str(i)})
-    w = m.window_messages(msgs)
-    assert len(w) == m.MAX_SESSION_MESSAGES, len(w)
-    assert w[0]["role"] == "system", "system prompt dropped"
-    assert w[-1] == msgs[-1], "did not keep most recent"
-check("session message window keeps system + recent", t_window)
+    session = {"system_prompt": "sys", "turns": []}
+    for i in range(50):
+        session["turns"].append({
+            "input": {"role": "user", "content": str(i)},
+            "output": [{"type": "reasoning", "encrypted_content": f"r{i}"},
+                       {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": str(i)}]}],
+        })
+    items = m.build_session_input(session)
+    assert items[0] == {"role": "system", "content": "sys"}, items[0]
+    assert len(items) == 1 + 3 * m.MAX_SESSION_TURNS, len(items)
+    assert items[1] == {"role": "user", "content": str(50 - m.MAX_SESSION_TURNS)}, "window must start on a user turn"
+    assert items[-1]["type"] == "message" and items[-2]["encrypted_content"] == "r49"
+check("session window keeps system + whole recent turns", t_window)
 
 def t_lru():
     m.sessions.clear()
     for i in range(m.MAX_SESSIONS + 10):
-        m.sessions[f"s{i}"] = {"model": "x", "messages": [], "created_at": 0, "last_active": i}
+        m.sessions[f"s{i}"] = {"model": "x", "turns": [], "created_at": 0, "last_active": i}
     m.evict_sessions_over_limit()
     assert len(m.sessions) == m.MAX_SESSIONS, len(m.sessions)
     assert "s0" not in m.sessions and f"s{m.MAX_SESSIONS + 9}" in m.sessions
     m.sessions.clear()
 check("session count capped with LRU eviction", t_lru)
 
+def fake_responses(texts):
+    """Stub call_responses: records calls, returns canned outputs in order."""
+    calls = []
+    def stub(input_items, **kw):
+        calls.append({"input": list(input_items), **kw})
+        t = texts[min(len(calls) - 1, len(texts) - 1)]
+        return {"text": t, "citations": [], "usage": {}, "model": kw.get("model"),
+                "output": [{"type": "reasoning", "encrypted_content": f"enc-{t}"},
+                           {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": t}]}]}
+    return stub, calls
+
 def t_rollback():
     m.sessions.clear()
-    orig = m.call_grok_chat
-    m.call_grok_chat = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("API down"))
+    orig = m.call_responses
+    m.call_responses = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("API down"))
     try:
-        m.handle_chat({"message": "hi"})
-        raise AssertionError("exception not propagated")
-    except RuntimeError:
-        pass
+        try:
+            m.handle_chat({"message": "hi"})
+            raise AssertionError("exception not propagated")
+        except RuntimeError:
+            pass
+        assert not m.sessions, "failed first turn left an orphan session"
+        stub, _ = fake_responses(["ok"])
+        m.call_responses = stub
+        sid = m.handle_chat({"message": "one"})["session_id"]
+        m.call_responses = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("API down"))
+        try:
+            m.handle_chat({"message": "two", "session_id": sid})
+        except RuntimeError:
+            pass
+        assert len(m.sessions[sid]["turns"]) == 1, "failed turn was recorded"
     finally:
-        m.call_grok_chat = orig
-    assert len(m.sessions) == 1
-    sid = list(m.sessions)[0]
-    assert m.sessions[sid]["messages"] == [], m.sessions[sid]["messages"]
+        m.call_responses = orig
+        m.sessions.clear()
+check("failed chat turn leaves no trace", t_rollback)
+
+def t_chat_passes_reasoning_back():
     m.sessions.clear()
-check("failed chat turn rolls back user message", t_rollback)
+    orig = m.call_responses
+    stub, calls = fake_responses(["first", "second"])
+    m.call_responses = stub
+    try:
+        r1 = m.handle_chat({"message": "one", "system_prompt": "be brief", "reasoning_effort": "low"})
+        r2 = m.handle_chat({"message": "two", "session_id": r1["session_id"]})
+        assert r2["response"] == "second" and r2["turn"] == 2, r2
+        second_input = calls[1]["input"]
+        assert second_input[0] == {"role": "system", "content": "be brief"}, second_input[0]
+        assert {"type": "reasoning", "encrypted_content": "enc-first"} in second_input, "reasoning not passed back"
+        assert second_input[-1] == {"role": "user", "content": "two"}
+        assert calls[0]["prompt_cache_key"] == calls[1]["prompt_cache_key"], "cache key changed mid-session"
+        assert calls[0]["reasoning_effort"] == "low"
+    finally:
+        m.call_responses = orig
+        m.sessions.clear()
+check("chat re-sends encrypted reasoning with a stable cache key", t_chat_passes_reasoning_back)
 
 def t_override_warning():
     m.sessions.clear()
-    m.call_grok_chat = lambda *a, **k: "ok"
-    r1 = m.handle_chat({"message": "one"})
-    r2 = m.handle_chat({"message": "two", "session_id": r1["session_id"], "model": "grok-4.3"})
-    assert "warning" in r2 and "model" in r2["warning"], r2
-    m.sessions.clear()
+    orig = m.call_responses
+    m.call_responses, _ = fake_responses(["ok"])
+    try:
+        r1 = m.handle_chat({"message": "one"})
+        r2 = m.handle_chat({"message": "two", "session_id": r1["session_id"], "model": "grok-4.3"})
+        assert "warning" in r2 and "model" in r2["warning"], r2
+    finally:
+        m.call_responses = orig
+        m.sessions.clear()
 check("mid-session override reports being ignored", t_override_warning)
 
-# --- 7. video model modality guard ---------------------------------------
-def t_modality():
+# --- 7. video model capability guards -------------------------------------
+def capture_video_payload(fn):
+    captured = {}
+    orig = m._submit_video_job
+    m._submit_video_job = lambda url, payload, label: captured.update(url=url, payload=payload) or "req"
     try:
-        m.call_grok_video_gen("x", model="grok-imagine-video-1.5")
-        raise AssertionError("text-to-video allowed on image-only model")
+        fn()
+    finally:
+        m._submit_video_job = orig
+    return captured
+
+png = os.path.join(tmp, "frame.png")
+open(png, "wb").write(b"\x89PNG fake")
+
+def expect_value_error(fn, needle):
+    try:
+        fn()
     except ValueError as e:
-        assert "image-to-video only" in str(e), e
-check("grok-imagine-video-1.5 rejects text-to-video", t_modality)
+        assert needle in str(e), f"wrong error: {e}"
+        return
+    raise AssertionError(f"no ValueError (expected '{needle}')")
+
+def t_video_text_to_video_on_15():
+    c = capture_video_payload(lambda: m.call_grok_video_gen("a lake", model="grok-imagine-video-1.5"))
+    assert c["payload"] == {"model": "grok-imagine-video-1.5", "prompt": "a lake"}, c
+    c = capture_video_payload(lambda: m.call_grok_video_gen("a lake"))
+    assert c["payload"]["model"] == "grok-imagine-video-1.5-lite", "default should be 1.5-lite"
+check("text-to-video allowed on 1.5; default model is 1.5-lite", t_video_text_to_video_on_15)
+
+def t_video_capabilities():
+    gen = m.call_grok_video_gen
+    expect_value_error(lambda: gen("x", model="grok-imagine-video", resolution="1080p"), "720p")
+    expect_value_error(lambda: gen("x", model="grok-imagine-video-1.5-lite", reference_images=[png]), "reference images")
+    expect_value_error(lambda: gen("x", model="grok-imagine-video-1.5-lite", reference_voices=["eve"]), "grok-imagine-video-1.5")
+    expect_value_error(lambda: gen("x", model="grok-imagine-video", last_frame=png), "grok-imagine-video-1.5")
+    expect_value_error(lambda: gen("x", model="grok-imagine-video-1.5", reference_voices=["eve"], resolution="1080p"), "720p")
+    expect_value_error(lambda: gen("x", model="grok-imagine-video", reference_images=[png], duration=12), "10 seconds")
+    expect_value_error(lambda: gen("x", model="grok-imagine-video-1.5", reference_images=[png] * 15), "14")
+    expect_value_error(lambda: gen("", model="grok-imagine-video-1.5"), "prompt is required")
+    expect_value_error(lambda: gen("x", model="grok-imagine-image"), "not a video model")
+check("video capability rules enforced client-side", t_video_capabilities)
+
+def t_video_reference_payload():
+    c = capture_video_payload(lambda: m.call_grok_video_gen(
+        "<IMAGE_0> says hi with <AUDIO_0>", model="grok-imagine-video-1.5", duration=6,
+        image_path=png, last_frame="https://x/last.png", reference_voices=["Eve"],
+        keyframes=[{"image": png, "timestamp_s": 4}, {"image": png, "timestamp_s": 2}],
+        generate_audio=True,
+    ))
+    p = c["payload"]
+    assert p["image"]["url"].startswith("data:image/png;base64,"), p["image"]
+    assert p["last_frame"] == {"url": "https://x/last.png"}
+    assert p["reference_audios"] == [{"voice_id": "eve"}], p["reference_audios"]
+    assert [k["timestamp_s"] for k in p["keyframes"]] == [2.0, 4.0], "keyframes not sorted"
+    assert p["generate_audio"] is True
+    gen = m.call_grok_video_gen
+    expect_value_error(lambda: gen("x", model="grok-imagine-video-1.5", duration=4,
+                                   keyframes=[{"image": png, "timestamp_s": 4}]), "strictly between")
+    expect_value_error(lambda: gen("x", model="grok-imagine-video-1.5",
+                                   keyframes=[{"image": png, "timestamp_s": 2.0}, {"image": png, "timestamp_s": 2.1}]), "1/3")
+    expect_value_error(lambda: gen("x", model="grok-imagine-video-1.5", reference_voices=["nobody"]), "Unknown voice")
+check("reference-to-video payload: frames, voices, keyframes", t_video_reference_payload)
 
 def t_modality_edit():
-    try:
-        m.call_grok_video_edit("x", video_url="http://v/1.mp4", model="grok-imagine-video-1.5")
-        raise AssertionError("video editing allowed on image-only model")
-    except ValueError as e:
-        assert "cannot edit video" in str(e), e
-    assert "grok-imagine-video-1.5" not in m.VIDEO_EDIT_MODELS, m.VIDEO_EDIT_MODELS
-check("grok-imagine-video-1.5 rejects video editing", t_modality_edit)
+    expect_value_error(lambda: m.call_grok_video_edit("x", video_url="http://v/1.mp4", model="grok-imagine-video-1.5"), "cannot edit")
+    expect_value_error(lambda: m.call_grok_video_extend("x", video_url="http://v/1.mp4", model="grok-imagine-video-1.5-lite"), "cannot extend")
+    expect_value_error(lambda: m.call_grok_video_extend("x", video_url="http://v/1.mp4", duration=11), "between 2 and 10")
+    expect_value_error(lambda: m.call_grok_video_extend("x"), "exactly one")
+    c = capture_video_payload(lambda: m.call_grok_video_extend("next", video_url="http://v/1.mp4", duration=5))
+    assert c["url"].endswith("/videos/extensions"), c["url"]
+    assert c["payload"] == {"model": "grok-imagine-video", "prompt": "next", "video": {"url": "http://v/1.mp4"}, "duration": 5}, c
+check("edit/extend restricted to grok-imagine-video", t_modality_edit)
 
-# --- 8. TTS length cap ----------------------------------------------------
+def t_video_moderation():
+    class Done(FakeResponse):
+        def json(self): return {"status": "done", "video": {"url": "", "respect_moderation": False}}
+    orig = m.requests.get
+    m.requests.get = lambda *a, **k: Done(200)
+    try:
+        m.poll_video_status("req-9")
+        raise AssertionError("moderated video treated as success")
+    except RuntimeError as e:
+        assert "moderation" in str(e) and "req-9" in str(e), e
+    finally:
+        m.requests.get = orig
+check("moderated video reports a clear error", t_video_moderation)
+
+# --- 8. images ------------------------------------------------------------
+def capture_http(response_json, headers=None, content=b""):
+    """Stub request_with_retry; returns (captured, restore)."""
+    captured = []
+    class R:
+        status_code = 200
+        text = ""
+        def __init__(self): self.headers = headers or {"Content-Type": "application/json"}; self.content = content
+        def json(self): return response_json
+    orig = m.request_with_retry
+    m.request_with_retry = lambda method, url, **kw: captured.append({"method": method, "url": url, **kw}) or R()
+    return captured, lambda: setattr(m, "request_with_retry", orig)
+
+def t_image_options():
+    expect_value_error(lambda: m.call_grok_image_gen("x", model="grok-imagine-image", quality="medium"), "quality")
+    expect_value_error(lambda: m.call_grok_image_edit("x", [png, png], model="grok-imagine-image"), "Multi-image")
+    expect_value_error(lambda: m.call_grok_image_edit("x", [png] * 6, model="grok-imagine-image-2.0"), "At most 5")
+    expect_value_error(lambda: m.call_grok_image_gen("x", model="grok-imagine-image-quality"), "retired")
+    cap, restore = capture_http({"data": [{"b64_json": "QUJD", "mime_type": "image/png"}], "usage": {"cost_in_usd_ticks": 400000000}})
+    try:
+        out = m.call_grok_image_edit("merge", [png, "https://x/y.jpg"], model="grok-imagine-image-2.0", quality="low", resolution="1.5k")
+        p = cap[0]["json"]
+        assert "image" not in p and len(p["images"]) == 2 and p["images"][1] == {"url": "https://x/y.jpg"}, p
+        assert p["quality"] == "low" and p["resolution"] == "1.5k"
+        assert out["cost"] == "$0.0400", out["cost"]
+        assert out["images"][0]["mime_type"] == "image/png"
+    finally:
+        restore()
+check("image options validated; multi-image edit payload", t_image_options)
+
+def t_image_extension_from_mime():
+    orig_dir = m.OUTPUT_DIR
+    m.OUTPUT_DIR = os.path.join(tmp, "imgs")
+    try:
+        saved = m.save_generated_images([{"b64_json": "QUJD", "mime_type": "image/png"}], [None], False)
+        assert saved[0].endswith(".png"), saved
+    finally:
+        m.OUTPUT_DIR = orig_dir
+check("auto-saved image uses the returned format's extension", t_image_extension_from_mime)
+
+def t_unique_auto_paths():
+    d = os.path.join(tmp, "uniq")
+    a = m.unique_output_path(d, "grok_x", "mp3")
+    open(a, "w").write("x")
+    b = m.unique_output_path(d, "grok_x", "mp3")
+    assert a != b and b.endswith("grok_x-2.mp3"), b
+check("auto-save paths never collide within the same second", t_unique_auto_paths)
+
+def t_image_formats():
+    gif = os.path.join(tmp, "a.gif")
+    open(gif, "wb").write(b"GIF89a")
+    expect_value_error(lambda: m.validate_image_path(gif), "Unsupported image type")
+check("GIF/BMP no longer accepted as image input", t_image_formats)
+
+# --- 9. audio ---------------------------------------------------------------
 def t_tts_cap():
+    assert m.MAX_TTS_TEXT_LENGTH == 60000
     assert m.MAX_TTS_TEXT_LENGTH < m.MAX_PROMPT_LENGTH
-check("TTS has its own length cap", t_tts_cap)
+check("TTS has its own length cap (API max 60k)", t_tts_cap)
+
+def t_tts_payload_and_envelope():
+    cap, restore = capture_http({"audio": "QUJD", "audio_timestamps": {"graph_chars": ["A"]}, "duration": 0.5})
+    try:
+        out = m.call_grok_tts("A", "celeste", "auto", speed=1.2, text_normalization=True,
+                              replace={"nginx": "/ˈɛndʒɪn ˈɛks/"}, with_timestamps=True, sample_rate=48000)
+        p = cap[0]["json"]
+        assert p["speed"] == 1.2 and p["text_normalization"] is True and p["with_timestamps"] is True
+        assert p["output_format"] == {"sample_rate": 48000, "codec": "mp3"}, p["output_format"]
+        assert out["audio"] == b"ABC" and out["timestamps"] == {"graph_chars": ["A"]} and out["duration"] == 0.5
+    finally:
+        restore()
+    cap, restore = capture_http(None, headers={"Content-Type": "audio/mpeg"}, content=b"\xff\xf3raw")
+    try:
+        assert m.call_grok_tts("hi", "eve")["audio"] == b"\xff\xf3raw"
+    finally:
+        restore()
+    expect_value_error(lambda: m.call_grok_tts("x", "eve", speed=2.0), "speed")
+    expect_value_error(lambda: m.call_grok_tts("x", "eve", audio_format="wav", bitrate=128), "mp3 only")
+check("TTS new params; raw audio and JSON envelope both handled", t_tts_payload_and_envelope)
+
+def t_voices():
+    orig = m.get_builtin_voices
+    m.get_builtin_voices = lambda: dict(m.BUILTIN_VOICES_FALLBACK)
+    try:
+        assert m.normalize_voice("Celeste") == "celeste"
+        assert m.normalize_voice("ab12cd34") == "ab12cd34"   # custom clone id
+        expect_value_error(lambda: m.normalize_voice("bogus"), "Unknown voice")
+        expect_value_error(lambda: m.delete_custom_voice("eve"), "custom voice ID")
+    finally:
+        m.get_builtin_voices = orig
+    assert len(m.BUILTIN_VOICES_FALLBACK) == 28
+check("voice ids: 28 built-ins, case-insensitive, custom ids", t_voices)
+
+def t_stt_params():
+    raw = os.path.join(tmp, "call.ulaw")
+    open(raw, "wb").write(b"\x00" * 10)
+    expect_value_error(lambda: m.call_grok_stt(audio_path=raw), "sample_rate")
+    expect_value_error(lambda: m.call_grok_stt(audio_url="https://a/b.mp3", format=True), "language")
+    cap, restore = capture_http({"text": "hello"})
+    try:
+        m.call_grok_stt(audio_path=raw, sample_rate=8000, redact=["pii", "pci"], vad_threshold=0.2)
+        c = cap[0]
+        assert c["data"]["audio_format"] == "mulaw" and c["data"]["sample_rate"] == "8000", c["data"]
+        assert c["data"]["vad_threshold"] == "0.2"
+        names = [f[0] for f in c["files"]]
+        assert names.count("redact") == 2 and names[-1] == "file", names
+    finally:
+        restore()
+check("STT raw audio, redaction and VAD params", t_stt_params)
+
+# --- tool schema sanity -----------------------------------------------------
+def t_tool_schemas():
+    tools = m.build_tools()
+    names = [t["name"] for t in tools]
+    assert len(names) == len(set(names)), "duplicate tool names"
+    for expected in ("extend_video", "list_voices", "create_voice", "delete_voice"):
+        assert expected in names, f"{expected} missing"
+    for t in tools:
+        schema = t["inputSchema"]
+        json.dumps(schema)
+        for req in schema.get("required", []):
+            assert req in schema["properties"], f"{t['name']}: required '{req}' not in properties"
+    gv = next(t for t in tools if t["name"] == "generate_video")["inputSchema"]["properties"]
+    assert set(gv["aspect_ratio"]["enum"]) >= {"21:9", "5:2"}
+    gi = next(t for t in tools if t["name"] == "generate_image")["inputSchema"]["properties"]
+    assert "grok-imagine-image-quality" not in gi["model"]["enum"]
+check("tool schemas well-formed; new tools present", t_tool_schemas)
 
 def t_overwrite_checked_before_spending():
     """A doomed save_path must be rejected before any billable API call."""
@@ -217,12 +510,6 @@ def t_overwrite_checked_before_spending():
 check("overwrite is checked before any billable call", t_overwrite_checked_before_spending)
 
 # --- 9. HTTP retry wrapper ------------------------------------------------
-class FakeResponse:
-    def __init__(self, status_code, headers=None):
-        self.status_code = status_code
-        self.headers = headers or {}
-        self.text = f"status {status_code}"
-
 def with_stubbed_http(statuses, fn):
     """Run fn with requests.request returning the given statuses in order."""
     calls = []
